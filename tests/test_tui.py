@@ -9,7 +9,7 @@ from tui import ConfirmToolScreen, SubaTUI
 
 
 class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
-    async def test_slash_commands_and_chat_with_tool_confirmation(self) -> None:
+    async def test_slash_commands_mode_toggle_and_tool_confirmation(self) -> None:
         def fake_chat(**kwargs):
             if len(kwargs["messages"]) == 2:
                 call = SimpleNamespace(
@@ -27,38 +27,63 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
             async with app.run_test() as pilot:
                 await pilot.pause()
 
-                # Check initial widgets
+                # Check hero logo, footer mode label, and input
+                self.assertIsNotNone(app.query_one("#hero-logo", Static))
+                footer_right = app.query_one("#footer-right", Static)
+                self.assertEqual(str(footer_right.content), "ask · test-model")
+
                 inp = app.query_one("#prompt-input", Input)
                 self.assertFalse(inp.disabled)
+
+                # Test Shift+Tab toggles ask <-> auto
+                await pilot.press("shift+tab")
+                await pilot.pause()
+                self.assertTrue(app.auto_approve)
+                self.assertEqual(str(footer_right.content), "auto · test-model")
+                await pilot.press("shift+tab")
+                await pilot.pause()
+                self.assertFalse(app.auto_approve)
+
+                # Test slash hint bar & Tab completion
+                inp.value = "/mo"
+                await pilot.pause()
+                hints = app.query_one("#slash-hints", Static)
+                self.assertTrue(hints.has_class("visible"))
+                await pilot.press("tab")
+                await pilot.pause()
+                self.assertEqual(inp.value, "/model ")
 
                 # Test /model command
                 inp.value = "/model custom-9b"
                 await pilot.press("enter")
                 await pilot.pause()
                 self.assertEqual(app.agent.model, "custom-9b")
+                self.assertEqual(str(footer_right.content), "ask · custom-9b")
 
-                # Test /tools command
+                # Test ? help shortcut and /tools command
+                inp.value = "?"
+                await pilot.press("enter")
+                await pilot.pause()
                 inp.value = "/tools"
                 await pilot.press("enter")
                 await pilot.pause()
                 sys_msgs = [str(w.content) for w in app.query(".system-msg") if isinstance(w, Static)]
+                self.assertTrue(any("Shift+Tab" in m for m in sys_msgs))
                 self.assertTrue(any("run_command" in m for m in sys_msgs))
 
                 # Submit user prompt that triggers ConfirmToolScreen
                 inp.value = "create test file"
                 await pilot.press("enter")
 
-                # Wait until ConfirmToolScreen appears
                 for _ in range(40):
                     if isinstance(app.screen, ConfirmToolScreen):
                         break
                     await asyncio.sleep(0.05)
                 self.assertIsInstance(app.screen, ConfirmToolScreen)
 
-                # Deny the tool via 'n' key so no file is written
+                # Deny the tool via 'n' key
                 await pilot.press("n")
 
-                # Wait for worker completion
                 for _ in range(40):
                     if not app._busy:
                         break
