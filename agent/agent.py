@@ -1,39 +1,59 @@
+import json
 import ollama
 from config import MODEL, MAX_STEPS
 from tools import ALL_TOOLS, TOOL_MAP
 from .prompts import SYSTEM_PROMPT
+
 
 class Agent:
     def __init__(self, model: str = MODEL):
         self.model = model
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    def run(self, user_input: str, on_token=None, on_tool=None, confirm_tool=None) -> str:
-        self.messages.append({"role": "user", "content": user_input})
+    def _stream_turn(self, on_token=None, use_tools: bool = True) -> tuple[str, list]:
+        kwargs = {
+            "model": self.model,
+            "messages": self.messages,
+            "stream": True,
+            "options": {"num_ctx": 16384},
+        }
+        if use_tools:
+            kwargs["tools"] = ALL_TOOLS
+
+        stream = ollama.chat(**kwargs)
+        content_parts = []
+        tool_calls = []
+
+        for chunk in stream:
+            msg = chunk.message
+            if msg.content:
+                content_parts.append(msg.content)
+                if on_token:
+                    on_token(msg.content)
+            if msg.tool_calls:
+                tool_calls.extend(msg.tool_calls)
+
+        return "".join(content_parts), tool_calls
+
+    def run(
+        self,
+        user_input: str,
+        images: list[str] | None = None,
+        on_token=None,
+        on_tool=None,
+        confirm_tool=None,
+    ) -> str:
+        user_msg: dict = {"role": "user", "content": user_input}
+        if images:
+            user_msg["images"] = list(images)
+        self.messages.append(user_msg)
+
+        call_counts: dict[str, int] = {}
 
         for _ in range(MAX_STEPS):
-            stream = ollama.chat(
-                model=self.model,
-                messages=self.messages,
-                tools=ALL_TOOLS,
-                stream=True,
-                options={"num_ctx": 16384},
-            )
+            full_content, tool_calls = self._stream_turn(on_token=on_token, use_tools=True)
 
-            content_parts = []
-            tool_calls = []
-
-            for chunk in stream:
-                msg = chunk.message
-                if msg.content:
-                    content_parts.append(msg.content)
-                    if on_token:
-                        on_token(msg.content)
-                if msg.tool_calls:
-                    tool_calls.extend(msg.tool_calls)
-
-            full_content = "".join(content_parts)
-            assistant_msg = {"role": "assistant", "content": full_content}
+            assistant_msg: dict = {"role": "assistant", "content": full_content}
             if tool_calls:
                 assistant_msg["tool_calls"] = tool_calls
             self.messages.append(assistant_msg)
@@ -41,13 +61,29 @@ class Agent:
             if not tool_calls:
                 return full_content or "(Model không trả về nội dung — thử gõ /clear để làm mới context)"
 
+            loop_broken = False
             for call in tool_calls:
                 name = call.function.name
                 args = call.function.arguments or {}
-                if confirm_tool and not confirm_tool(name, args):
+                sig = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
+                call_counts[sig] = call_counts.get(sig, 0) + 1
+
+                if call_counts[sig] >= 4:
+                    result = (
+                        f"Error: {name} repeated {call_counts[sig]} times with identical arguments. "
+                        "Stopping loop."
+                    )
+                    loop_broken = True
+                elif call_counts[sig] == 3:
+                    result = (
+                        f"Error: you already ran {name} with these exact arguments 3 times. "
+                        "Try a different approach or answer the user directly."
+                    )
+                elif confirm_tool and not confirm_tool(name, args):
                     result = "Error: user denied permission to run this tool."
                 else:
                     result = self._run_tool(call)
+
                 if on_tool:
                     on_tool(name, args, result)
                 self.messages.append({
@@ -56,7 +92,17 @@ class Agent:
                     "content": result,
                 })
 
-        return "Stopped: too many steps."
+            if loop_broken:
+                break
+
+        # Final summary fallback without tools so the user gets a useful answer
+        self.messages.append({
+            "role": "user",
+            "content": "Bạn đã hết lượt gọi tool. Hãy tóm tắt ngắn gọn kết quả đã làm được và những gì còn lại cho người dùng.",
+        })
+        summary, _ = self._stream_turn(on_token=on_token, use_tools=False)
+        self.messages.append({"role": "assistant", "content": summary})
+        return summary or "Stopped: too many steps."
 
     def compact(self) -> str:
         """Summarize older messages to free up context window."""
