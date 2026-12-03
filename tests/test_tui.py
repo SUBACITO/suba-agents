@@ -109,8 +109,8 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
     async def test_startup_update_prompt_accept_and_skip(self) -> None:
         app = SubaTUI(model="test-model", auto_approve=False, check_updates=True)
 
-        with patch("tui.check_latest_version", return_value="0.9.0"):
-            with patch("tui.run_self_update", return_value=(True, "Updated to v0.9.0")):
+        with patch("tui.check_latest_version", return_value="v0.9.0"):
+            with patch("tui.run_self_update", return_value=(True, "Updated to v0.9.0")) as mock_upd:
                 async with app.run_test() as pilot:
                     confirm_box = app.query_one("#confirm-box", Vertical)
                     for _ in range(40):
@@ -119,7 +119,8 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(0.05)
                     self.assertTrue(app._choice_active)
                     title = str(app.query_one("#confirm-title", Static).content)
-                    self.assertIn("0.9.0", title)
+                    self.assertIn("v0.9.0", title)
+                    self.assertNotIn("vv", title)
 
                     # Accept update via 'y'
                     await pilot.press("y")
@@ -127,6 +128,7 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
                         if not app._busy and not app._choice_active:
                             break
                         await asyncio.sleep(0.05)
+                    mock_upd.assert_called_once_with(tag="v0.9.0")
                     sys_msgs = [str(w.content) for w in app.query(".system-msg") if isinstance(w, Static)]
                     self.assertTrue(any("Updated to v0.9.0" in m for m in sys_msgs))
 

@@ -350,6 +350,9 @@ class SubaTUI(App):
         self._render_choice_options()
 
         self.query_one("#confirm-box", Vertical).add_class("visible")
+        inp = self.query_one("#prompt-input", Input)
+        inp.disabled = True
+        self.set_focus(None)
         self.query_one("#prompt-row").add_class("hidden")
         self.query_one("#rule-top").add_class("hidden")
         self.query_one("#rule-bottom").add_class("hidden")
@@ -367,7 +370,10 @@ class SubaTUI(App):
         self.query_one("#rule-top").remove_class("hidden")
         self.query_one("#rule-bottom").remove_class("hidden")
         self.query_one("#footer-left", Static).update("? for shortcuts")
-        self.query_one("#prompt-input", Input).focus()
+        inp = self.query_one("#prompt-input", Input)
+        if not self._busy:
+            inp.disabled = False
+            inp.focus()
         if cb is not None:
             cb(choice)
 
@@ -588,11 +594,12 @@ class SubaTUI(App):
                 self._scroll_bottom()
             return
 
+        display_ver = latest.lstrip("v")
         inp = self.query_one("#prompt-input", Input)
         if not manual and (self._busy or self._choice_active or inp.value.strip()):
             chat.mount(
                 Static(
-                    f"Có phiên bản mới v{latest} (hiện tại v{VERSION}) — gõ /update để cập nhật.",
+                    f"Có phiên bản mới v{display_ver} (hiện tại v{VERSION}) — gõ /update để cập nhật.",
                     classes="system-msg",
                 )
             )
@@ -601,14 +608,15 @@ class SubaTUI(App):
 
         def _on_update_choice(choice: str) -> None:
             if choice == "yes":
+                self._busy = True
                 self._run_update_worker(latest)
             else:
-                chat.mount(Static(f"Đã bỏ qua cập nhật v{latest}. Có thể chạy /update sau.", classes="system-msg"))
+                chat.mount(Static(f"Đã bỏ qua cập nhật v{display_ver}. Có thể chạy /update sau.", classes="system-msg"))
                 self._scroll_bottom()
 
         self._show_inline_choice(
-            f"New version available: v{VERSION} → v{latest}",
-            f"Repo: {REPO_URL}",
+            f"New version available: v{VERSION} → v{display_ver}",
+            f"Tag: {latest} · Repo: {REPO_URL}",
             _UPDATE_OPTIONS,
             _on_update_choice,
         )
@@ -622,8 +630,8 @@ class SubaTUI(App):
     def _run_update_worker(self, latest: str) -> None:
         self._busy = True
         self.call_from_thread(setattr, self.query_one("#prompt-input", Input), "disabled", True)
-        self.call_from_thread(self._start_spinner, f"Updating to v{latest}...")
-        ok, msg = run_self_update()
+        self.call_from_thread(self._start_spinner, f"Updating to {latest}...")
+        ok, msg = run_self_update(tag=latest)
 
         def _done() -> None:
             self._stop_spinner()
