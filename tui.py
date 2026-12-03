@@ -1,5 +1,6 @@
 from pathlib import Path
 import threading
+from typing import Callable
 
 from rich.text import Text
 from textual import on, work
@@ -10,8 +11,9 @@ from textual.events import Key
 from textual.widgets import Input, Markdown, Static
 
 from agent.agent import Agent
-from config import MODEL
+from config import MODEL, VERSION
 from tools import MUTATING_TOOLS, TOOL_MAP
+from updater import REPO_URL, check_latest_version, run_self_update
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/clear", "Làm mới cuộc trò chuyện"),
@@ -19,6 +21,7 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/model", "Đổi model Ollama (/model <tên>)"),
     ("/mode", "Chuyển chế độ hỏi xác nhận / tự chạy"),
     ("/tools", "Xem danh sách tools đang bật"),
+    ("/update", "Kiểm tra & cập nhật bản mới"),
     ("/help", "Xem phím tắt và lệnh"),
     ("/exit", "Thoát ứng dụng"),
 ]
@@ -27,6 +30,11 @@ _CONFIRM_OPTIONS: list[tuple[str, str]] = [
     ("yes", "1. Yes (y)"),
     ("always", "2. Always allow this session (a)"),
     ("no", "3. No (n)"),
+]
+
+_UPDATE_OPTIONS: list[tuple[str, str]] = [
+    ("yes", "1. Update now (y)"),
+    ("no", "2. Skip (n)"),
 ]
 
 # 6-row pixel-art 'S' logo
@@ -211,10 +219,16 @@ class SubaTUI(App):
     }
     """
 
-    def __init__(self, model: str = MODEL, auto_approve: bool = False) -> None:
+    def __init__(
+        self,
+        model: str = MODEL,
+        auto_approve: bool = False,
+        check_updates: bool = True,
+    ) -> None:
         super().__init__()
         self.agent = Agent(model=model)
         self.auto_approve = auto_approve
+        self.check_updates = check_updates
         self._busy = False
         self._history: list[str] = []
         self._history_idx = 0
@@ -223,11 +237,12 @@ class SubaTUI(App):
         self._spin_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
         self._spin_idx = 0
         self._spin_timer = None
-        # Inline tool confirmation state
-        self._confirm_active = False
-        self._confirm_idx = 0
-        self._confirm_event: threading.Event | None = None
-        self._confirm_choice = "no"
+        self._spinner_label = "Thinking..."
+        # Shared inline choice prompt state (tool confirmation & update prompt)
+        self._choice_active = False
+        self._choice_idx = 0
+        self._choice_options: list[tuple[str, str]] = []
+        self._choice_callback: Callable[[str], None] | None = None
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat-log")
@@ -252,6 +267,8 @@ class SubaTUI(App):
     def on_mount(self) -> None:
         self._mount_welcome()
         self.query_one("#prompt-input", Input).focus()
+        if self.check_updates:
+            self._check_update_worker(manual=False)
 
     def _mode_label(self) -> str:
         mode = "auto" if self.auto_approve else "ask"
@@ -263,7 +280,7 @@ class SubaTUI(App):
     def _mount_welcome(self) -> None:
         chat = self.query_one("#chat-log", VerticalScroll)
         info = Text()
-        info.append("suba-agent 0.1.0\n", style="bold #58a6ff")
+        info.append(f"suba-agent {VERSION}\n", style="bold #58a6ff")
         info.append("local · ollama\n", style="#8b949e")
         info.append(f"{self.agent.model}\n", style="#c9d1d9")
         info.append(f"{Path.cwd()}", style="#6e7681")
@@ -280,11 +297,12 @@ class SubaTUI(App):
     def _scroll_bottom(self) -> None:
         self.query_one("#chat-log", VerticalScroll).scroll_end(animate=False)
 
-    def _start_spinner(self) -> None:
+    def _start_spinner(self, label: str = "Thinking...") -> None:
+        self._spinner_label = label
         line = self.query_one("#thinking-line", Static)
         line.add_class("visible")
         self._spin_idx = 0
-        line.update(f"{self._spin_frames[0]} Thinking...")
+        line.update(f"{self._spin_frames[0]} {self._spinner_label}")
         if self._spin_timer is None:
             self._spin_timer = self.set_interval(0.1, self._tick_spinner)
 
@@ -293,7 +311,7 @@ class SubaTUI(App):
         if not line.has_class("visible"):
             return
         self._spin_idx = (self._spin_idx + 1) % len(self._spin_frames)
-        line.update(f"{self._spin_frames[self._spin_idx]} Thinking...")
+        line.update(f"{self._spin_frames[self._spin_idx]} {self._spinner_label}")
 
     def _stop_spinner(self) -> None:
         if self._spin_timer is not None:
@@ -303,48 +321,55 @@ class SubaTUI(App):
         line.remove_class("visible")
         line.update("")
 
-    def _render_confirm_options(self) -> None:
+    def _render_choice_options(self) -> None:
         rendered = Text()
-        for i, (_key, label) in enumerate(_CONFIRM_OPTIONS):
-            if i == self._confirm_idx:
+        for i, (_key, label) in enumerate(self._choice_options):
+            if i == self._choice_idx:
                 rendered.append(f"❯ {label}", style="bold #58a6ff")
             else:
                 rendered.append(f"  {label}", style="#8b949e")
-            if i < len(_CONFIRM_OPTIONS) - 1:
+            if i < len(self._choice_options) - 1:
                 rendered.append("\n")
         self.query_one("#confirm-options", Static).update(rendered)
 
-    def _show_inline_confirm(self, name: str, args: dict, event: threading.Event) -> None:
+    def _show_inline_choice(
+        self,
+        title: str,
+        body: str,
+        options: list[tuple[str, str]],
+        callback: Callable[[str], None],
+    ) -> None:
         self._stop_spinner()
-        self._confirm_active = True
-        self._confirm_idx = 0
-        self._confirm_event = event
-        self._confirm_choice = "no"
+        self._choice_active = True
+        self._choice_idx = 0
+        self._choice_options = options
+        self._choice_callback = callback
 
-        args_preview = "\n".join(f"{k}: {repr(v)[:240]}" for k, v in args.items()) or "(no arguments)"
-        self.query_one("#confirm-title", Static).update(f"Allow {name}?")
-        self.query_one("#confirm-args", Static).update(args_preview)
-        self._render_confirm_options()
+        self.query_one("#confirm-title", Static).update(title)
+        self.query_one("#confirm-args", Static).update(body)
+        self._render_choice_options()
 
         self.query_one("#confirm-box", Vertical).add_class("visible")
         self.query_one("#prompt-row").add_class("hidden")
         self.query_one("#rule-top").add_class("hidden")
         self.query_one("#rule-bottom").add_class("hidden")
-        self.query_one("#footer-left", Static).update("↑/↓ select · Enter confirm · y/a/n")
+        self.query_one("#footer-left", Static).update("↑/↓ select · Enter confirm · y/n")
         self._scroll_bottom()
 
-    def _resolve_inline_confirm(self, choice: str) -> None:
-        if not self._confirm_active:
+    def _resolve_inline_choice(self, choice: str) -> None:
+        if not self._choice_active:
             return
-        self._confirm_choice = choice
-        self._confirm_active = False
+        cb = self._choice_callback
+        self._choice_active = False
+        self._choice_callback = None
         self.query_one("#confirm-box", Vertical).remove_class("visible")
         self.query_one("#prompt-row").remove_class("hidden")
         self.query_one("#rule-top").remove_class("hidden")
         self.query_one("#rule-bottom").remove_class("hidden")
         self.query_one("#footer-left", Static).update("? for shortcuts")
-        if self._confirm_event is not None:
-            self._confirm_event.set()
+        self.query_one("#prompt-input", Input).focus()
+        if cb is not None:
+            cb(choice)
 
     async def action_clear_chat(self) -> None:
         if self._busy:
@@ -385,22 +410,25 @@ class SubaTUI(App):
 
     @on(Key)
     def _handle_keys(self, event: Key) -> None:
-        if self._confirm_active:
+        if self._choice_active:
             key = event.key.lower()
+            valid_keys = {k for k, _ in self._choice_options}
             if key == "up":
-                self._confirm_idx = (self._confirm_idx - 1) % len(_CONFIRM_OPTIONS)
-                self._render_confirm_options()
+                self._choice_idx = (self._choice_idx - 1) % len(self._choice_options)
+                self._render_choice_options()
             elif key == "down":
-                self._confirm_idx = (self._confirm_idx + 1) % len(_CONFIRM_OPTIONS)
-                self._render_confirm_options()
+                self._choice_idx = (self._choice_idx + 1) % len(self._choice_options)
+                self._render_choice_options()
             elif key == "enter":
-                self._resolve_inline_confirm(_CONFIRM_OPTIONS[self._confirm_idx][0])
-            elif key in ("y", "1"):
-                self._resolve_inline_confirm("yes")
-            elif key in ("a", "2"):
-                self._resolve_inline_confirm("always")
-            elif key in ("n", "3", "escape"):
-                self._resolve_inline_confirm("no")
+                self._resolve_inline_choice(self._choice_options[self._choice_idx][0])
+            elif key in ("y", "1") and "yes" in valid_keys:
+                self._resolve_inline_choice("yes")
+            elif key in ("a", "2") and "always" in valid_keys:
+                self._resolve_inline_choice("always")
+            elif key == "2" and "always" not in valid_keys and "no" in valid_keys:
+                self._resolve_inline_choice("no")
+            elif key in ("n", "3", "escape") and "no" in valid_keys:
+                self._resolve_inline_choice("no")
             event.prevent_default()
             event.stop()
             return
@@ -458,6 +486,9 @@ class SubaTUI(App):
             return
         if text == "/mode":
             self.action_toggle_mode()
+            return
+        if text == "/update":
+            self._check_update_worker(manual=True)
             return
         if text == "/tools":
             chat = self.query_one("#chat-log", VerticalScroll)
@@ -528,13 +559,84 @@ class SubaTUI(App):
         if name not in MUTATING_TOOLS or self.auto_approve:
             return True
         done = threading.Event()
-        self.call_from_thread(self._show_inline_confirm, name, args, done)
+        decision_box = ["no"]
+
+        def _on_choice(choice: str) -> None:
+            decision_box[0] = choice
+            done.set()
+
+        args_preview = "\n".join(f"{k}: {repr(v)[:240]}" for k, v in args.items()) or "(no arguments)"
+        self.call_from_thread(
+            self._show_inline_choice,
+            f"Allow {name}?",
+            args_preview,
+            _CONFIRM_OPTIONS,
+            _on_choice,
+        )
         done.wait()
-        if self._confirm_choice == "always":
+        if decision_box[0] == "always":
             self.auto_approve = True
             self.call_from_thread(self._refresh_footer)
             return True
-        return self._confirm_choice == "yes"
+        return decision_box[0] == "yes"
+
+    def _prompt_update_ui(self, latest: str, manual: bool) -> None:
+        chat = self.query_one("#chat-log", VerticalScroll)
+        if not latest:
+            if manual:
+                chat.mount(Static(f"Đang dùng bản mới nhất (v{VERSION}).", classes="system-msg"))
+                self._scroll_bottom()
+            return
+
+        inp = self.query_one("#prompt-input", Input)
+        if not manual and (self._busy or self._choice_active or inp.value.strip()):
+            chat.mount(
+                Static(
+                    f"Có phiên bản mới v{latest} (hiện tại v{VERSION}) — gõ /update để cập nhật.",
+                    classes="system-msg",
+                )
+            )
+            self._scroll_bottom()
+            return
+
+        def _on_update_choice(choice: str) -> None:
+            if choice == "yes":
+                self._run_update_worker(latest)
+            else:
+                chat.mount(Static(f"Đã bỏ qua cập nhật v{latest}. Có thể chạy /update sau.", classes="system-msg"))
+                self._scroll_bottom()
+
+        self._show_inline_choice(
+            f"New version available: v{VERSION} → v{latest}",
+            f"Repo: {REPO_URL}",
+            _UPDATE_OPTIONS,
+            _on_update_choice,
+        )
+
+    @work(thread=True)
+    def _check_update_worker(self, manual: bool = False) -> None:
+        latest = check_latest_version(VERSION)
+        self.call_from_thread(self._prompt_update_ui, latest or "", manual)
+
+    @work(thread=True)
+    def _run_update_worker(self, latest: str) -> None:
+        self._busy = True
+        self.call_from_thread(setattr, self.query_one("#prompt-input", Input), "disabled", True)
+        self.call_from_thread(self._start_spinner, f"Updating to v{latest}...")
+        ok, msg = run_self_update()
+
+        def _done() -> None:
+            self._stop_spinner()
+            chat = self.query_one("#chat-log", VerticalScroll)
+            cls = "system-msg" if ok else "error-msg"
+            chat.mount(Static(msg, classes=cls))
+            self._busy = False
+            inp = self.query_one("#prompt-input", Input)
+            inp.disabled = False
+            inp.focus()
+            self._scroll_bottom()
+
+        self.call_from_thread(_done)
 
     @work(thread=True)
     def _run_agent_worker(self, prompt: str) -> None:
@@ -556,7 +658,7 @@ class SubaTUI(App):
     def _run_compact_worker(self) -> None:
         self._busy = True
         self.call_from_thread(setattr, self.query_one("#prompt-input", Input), "disabled", True)
-        self.call_from_thread(self._start_spinner)
+        self.call_from_thread(self._start_spinner, "Compacting context...")
         try:
             msg = self.agent.compact()
         except Exception as e:

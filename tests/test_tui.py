@@ -22,7 +22,7 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
                 return iter([SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[call]))])
             return iter([SimpleNamespace(message=SimpleNamespace(content="All **done**.", tool_calls=None))])
 
-        app = SubaTUI(model="test-model", auto_approve=False)
+        app = SubaTUI(model="test-model", auto_approve=False, check_updates=False)
 
         with patch("ollama.chat", side_effect=fake_chat):
             async with app.run_test() as pilot:
@@ -78,10 +78,10 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
 
                 confirm_box = app.query_one("#confirm-box", Vertical)
                 for _ in range(40):
-                    if app._confirm_active and confirm_box.has_class("visible"):
+                    if app._choice_active and confirm_box.has_class("visible"):
                         break
                     await asyncio.sleep(0.05)
-                self.assertTrue(app._confirm_active)
+                self.assertTrue(app._choice_active)
                 self.assertTrue(confirm_box.has_class("visible"))
 
                 # Navigate down twice (Yes -> Always -> No) and press Enter to deny
@@ -105,6 +105,30 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("enter")
                 await pilot.pause()
                 self.assertEqual(len(app.agent.messages), 1)
+
+    async def test_startup_update_prompt_accept_and_skip(self) -> None:
+        app = SubaTUI(model="test-model", auto_approve=False, check_updates=True)
+
+        with patch("tui.check_latest_version", return_value="0.9.0"):
+            with patch("tui.run_self_update", return_value=(True, "Updated to v0.9.0")):
+                async with app.run_test() as pilot:
+                    confirm_box = app.query_one("#confirm-box", Vertical)
+                    for _ in range(40):
+                        if app._choice_active and confirm_box.has_class("visible"):
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertTrue(app._choice_active)
+                    title = str(app.query_one("#confirm-title", Static).content)
+                    self.assertIn("0.9.0", title)
+
+                    # Accept update via 'y'
+                    await pilot.press("y")
+                    for _ in range(40):
+                        if not app._busy and not app._choice_active:
+                            break
+                        await asyncio.sleep(0.05)
+                    sys_msgs = [str(w.content) for w in app.query(".system-msg") if isinstance(w, Static)]
+                    self.assertTrue(any("Updated to v0.9.0" in m for m in sys_msgs))
 
 
 if __name__ == "__main__":
