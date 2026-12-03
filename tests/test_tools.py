@@ -121,6 +121,33 @@ class TestBasicToolsAndAgent(unittest.TestCase):
         # 4 tool turns + 1 final no-tools summary turn = 5 calls (instead of 40)
         self.assertEqual(calls_seen, [True, True, True, True, False])
 
+    def test_agent_thinking_and_tool_start_callbacks(self) -> None:
+        events = []
+
+        def fake_chat(**kwargs):
+            if len(kwargs["messages"]) == 2:
+                call = SimpleNamespace(function=SimpleNamespace(name="add", arguments={"a": 2, "b": 4}))
+                return iter([
+                    SimpleNamespace(message=SimpleNamespace(content="", thinking="hmm", tool_calls=None)),
+                    SimpleNamespace(message=SimpleNamespace(content="", thinking=None, tool_calls=[call])),
+                ])
+            return iter([SimpleNamespace(message=SimpleNamespace(content="6", thinking=None, tool_calls=None))])
+
+        with patch("ollama.chat", side_effect=fake_chat):
+            out = Agent().run(
+                "2+4",
+                on_thinking=lambda t: events.append(("thinking", t)),
+                on_tool_start=lambda n, a: events.append(("tool_start", n)),
+                on_tool=lambda n, a, r: events.append(("tool_done", n, r)),
+                on_token=lambda tok: events.append(("token", tok)),
+            )
+
+        self.assertEqual(out, "6")
+        self.assertEqual(
+            events,
+            [("thinking", "hmm"), ("tool_start", "add"), ("tool_done", "add", "6"), ("token", "6")],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

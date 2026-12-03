@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 from typing import Callable
 from urllib.parse import unquote, urlparse
 
@@ -346,6 +347,7 @@ class SubaTUI(App):
         self._spin_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
         self._spin_idx = 0
         self._spin_timer = None
+        self._spin_started_at = 0.0
         self._spinner_label = "Thinking..."
         # Shared inline choice prompt state (tool confirmation & update prompt)
         self._choice_active = False
@@ -424,6 +426,7 @@ class SubaTUI(App):
 
     def _start_spinner(self, label: str = "Thinking...") -> None:
         self._spinner_label = label
+        self._spin_started_at = time.monotonic()
         line = self.query_one("#thinking-line", Static)
         line.add_class("visible")
         self._spin_idx = 0
@@ -431,12 +434,21 @@ class SubaTUI(App):
         if self._spin_timer is None:
             self._spin_timer = self.set_interval(0.1, self._tick_spinner)
 
+    def _set_spinner_label(self, label: str) -> None:
+        if self._spinner_label != label:
+            self._spinner_label = label
+            line = self.query_one("#thinking-line", Static)
+            if not line.has_class("visible"):
+                self._start_spinner(label)
+
     def _tick_spinner(self) -> None:
         line = self.query_one("#thinking-line", Static)
         if not line.has_class("visible"):
             return
         self._spin_idx = (self._spin_idx + 1) % len(self._spin_frames)
-        line.update(f"{self._spin_frames[self._spin_idx]} {self._spinner_label}")
+        elapsed = int(time.monotonic() - self._spin_started_at)
+        suffix = f" ({elapsed}s)" if elapsed >= 1 else ""
+        line.update(f"{self._spin_frames[self._spin_idx]} {self._spinner_label}{suffix}")
 
     def _stop_spinner(self) -> None:
         if self._spin_timer is not None:
@@ -699,6 +711,11 @@ class SubaTUI(App):
         self._current_md.update(self._current_buf)
         self._scroll_bottom()
 
+    def _on_tool_start_ui(self, name: str, args: dict) -> None:
+        preview = ", ".join(f"{k}={repr(v)[:30]}" for k, v in args.items())
+        label = f"Running {name}({preview})..." if preview else f"Running {name}..."
+        self._start_spinner(label)
+
     def _append_tool_ui(self, name: str, args: dict, result: str) -> None:
         self._stop_spinner()
         self._current_md = None
@@ -711,7 +728,7 @@ class SubaTUI(App):
         chat = self.query_one("#chat-log", VerticalScroll)
         chat.mount(Static(f"⚙ {name}({args_str})\n  └ {icon} {preview}", classes="tool-msg"))
         self._scroll_bottom()
-        self._start_spinner()
+        self._start_spinner("Thinking...")
 
     def _finish_turn_ui(self, reply: str | None, error: str | None = None) -> None:
         self._stop_spinner()
@@ -818,12 +835,14 @@ class SubaTUI(App):
     def _run_agent_worker(self, prompt: str, images: list[str] | None = None) -> None:
         self._busy = True
         self.call_from_thread(setattr, self.query_one("#prompt-input", Input), "disabled", True)
-        self.call_from_thread(self._start_spinner)
+        self.call_from_thread(self._start_spinner, "Thinking...")
         try:
             reply = self.agent.run(
                 prompt,
                 images=images or None,
                 on_token=lambda tok: self.call_from_thread(self._append_token_ui, tok),
+                on_thinking=lambda _th: self.call_from_thread(self._set_spinner_label, "Reasoning..."),
+                on_tool_start=lambda n, a: self.call_from_thread(self._on_tool_start_ui, n, a),
                 on_tool=lambda n, a, r: self.call_from_thread(self._append_tool_ui, n, a, r),
                 confirm_tool=self._ask_confirm_sync,
             )

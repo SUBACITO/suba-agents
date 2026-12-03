@@ -173,6 +173,49 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(seen_images, [["/tmp/screen.png"]])
                     self.assertEqual(app._pending_images, [])
 
+    async def test_live_spinner_during_thinking_and_tool_execution(self) -> None:
+        import threading
+
+        gate = threading.Event()
+
+        def fake_chat(**kwargs):
+            if len(kwargs["messages"]) == 2:
+                call = SimpleNamespace(function=SimpleNamespace(name="add", arguments={"a": 1, "b": 2}))
+                return iter([
+                    SimpleNamespace(message=SimpleNamespace(content="Checking...", thinking="plan", tool_calls=None)),
+                    SimpleNamespace(message=SimpleNamespace(content="", thinking=None, tool_calls=[call])),
+                ])
+            return iter([SimpleNamespace(message=SimpleNamespace(content="3", thinking=None, tool_calls=None))])
+
+        def slow_run_tool(self_agent, call):
+            gate.wait(timeout=2)
+            return "3"
+
+        app = SubaTUI(model="test-model", auto_approve=True, check_updates=False)
+
+        with patch("ollama.chat", side_effect=fake_chat):
+            with patch("agent.agent.Agent._run_tool", slow_run_tool):
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+                    app.query_one("#prompt-input", Input).value = "calc"
+                    await pilot.press("enter")
+
+                    thinking_line = app.query_one("#thinking-line", Static)
+                    for _ in range(40):
+                        if thinking_line.has_class("visible") and "Running add" in str(thinking_line.content):
+                            break
+                        await asyncio.sleep(0.05)
+
+                    self.assertTrue(thinking_line.has_class("visible"))
+                    self.assertIn("Running add", str(thinking_line.content))
+                    gate.set()
+
+                    for _ in range(40):
+                        if not app._busy:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertFalse(thinking_line.has_class("visible"))
+
 
 if __name__ == "__main__":
     unittest.main()
