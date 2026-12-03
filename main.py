@@ -7,7 +7,7 @@ from rich.markdown import Markdown
 from rich.panel import Panel
 
 from agent.agent import Agent
-from config import MODEL
+from config import MODEL, VERSION
 from tools import MUTATING_TOOLS
 from tui import SubaTUI
 
@@ -85,6 +85,7 @@ def main() -> None:
     parser.add_argument("prompt", nargs="*", help="One-shot prompt (optional)")
     parser.add_argument("-m", "--model", default=MODEL, help=f"Ollama model (default: {MODEL})")
     parser.add_argument("-y", "--yes", action="store_true", help="Auto-approve all tool calls")
+    parser.add_argument("-V", "--version", action="version", version=f"suba-agent {VERSION}")
     args = parser.parse_args()
 
     piped_input = ""

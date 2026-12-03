@@ -20,5 +20,5 @@ dependencies = [
 suba = "main:main"
 
 [tool.setuptools]
-py-modules = ["main", "config", "tui"]
+py-modules = ["main", "config", "tui", "updater"]
 packages = ["agent", "tools"]
