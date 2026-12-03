@@ -13,11 +13,12 @@ dependencies = [
     "httpx",
     "rich",
     "prompt_toolkit",
+    "textual",
 ]
 
 [project.scripts]
 suba = "main:main"
 
 [tool.setuptools]
-py-modules = ["main", "config"]
+py-modules = ["main", "config", "tui"]
 packages = ["agent", "tools"]
