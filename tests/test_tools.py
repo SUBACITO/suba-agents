@@ -102,6 +102,25 @@ class TestBasicToolsAndAgent(unittest.TestCase):
         self.assertIn("Đã nén", msg)
         self.assertIn("summary text", agent.messages[1]["content"])
 
+    def test_agent_loop_guard_and_images(self) -> None:
+        calls_seen = []
+
+        def infinite_loop_chat(**kwargs):
+            calls_seen.append("tools" in kwargs)
+            if "tools" in kwargs:
+                call = SimpleNamespace(function=SimpleNamespace(name="add", arguments={"a": 1, "b": 2}))
+                return iter([SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[call]))])
+            return iter([SimpleNamespace(message=SimpleNamespace(content="Summary after loop.", tool_calls=None))])
+
+        with patch("ollama.chat", side_effect=infinite_loop_chat):
+            agent = Agent()
+            out = agent.run("loop", images=["/tmp/pic.png"])
+
+        self.assertEqual(out, "Summary after loop.")
+        self.assertEqual(agent.messages[1]["images"], ["/tmp/pic.png"])
+        # 4 tool turns + 1 final no-tools summary turn = 5 calls (instead of 40)
+        self.assertEqual(calls_seen, [True, True, True, True, False])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -132,6 +132,47 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
                     sys_msgs = [str(w.content) for w in app.query(".system-msg") if isinstance(w, Static)]
                     self.assertTrue(any("Updated to v0.9.0" in m for m in sys_msgs))
 
+    async def test_ctrl_v_image_paste_and_clear(self) -> None:
+        seen_images = []
+
+        def fake_chat(**kwargs):
+            seen_images.append(kwargs["messages"][1].get("images"))
+            return iter([SimpleNamespace(message=SimpleNamespace(content="Nice image!", tool_calls=None))])
+
+        app = SubaTUI(model="vision-model", auto_approve=False, check_updates=False)
+
+        with patch("tui.grab_clipboard", return_value=("image", "/tmp/screen.png")):
+            with patch("ollama.chat", side_effect=fake_chat):
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+                    attach = app.query_one("#attach-bar", Static)
+                    self.assertFalse(attach.has_class("visible"))
+
+                    # Ctrl+V attaches image, Ctrl+X clears it
+                    await pilot.press("ctrl+v")
+                    await pilot.pause()
+                    self.assertTrue(attach.has_class("visible"))
+                    self.assertEqual(app._pending_images, ["/tmp/screen.png"])
+
+                    await pilot.press("ctrl+x")
+                    await pilot.pause()
+                    self.assertFalse(attach.has_class("visible"))
+                    self.assertEqual(app._pending_images, [])
+
+                    # Ctrl+V again then submit prompt
+                    await pilot.press("ctrl+v")
+                    await pilot.pause()
+                    app.query_one("#prompt-input", Input).value = "describe this"
+                    await pilot.press("enter")
+
+                    for _ in range(40):
+                        if not app._busy:
+                            break
+                        await asyncio.sleep(0.05)
+
+                    self.assertEqual(seen_images, [["/tmp/screen.png"]])
+                    self.assertEqual(app._pending_images, [])
+
 
 if __name__ == "__main__":
     unittest.main()

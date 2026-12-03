@@ -1,19 +1,27 @@
+from datetime import datetime
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import threading
 from typing import Callable
+from urllib.parse import unquote, urlparse
 
 from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.events import Key
+from textual.events import Key, Paste
 from textual.widgets import Input, Markdown, Static
 
 from agent.agent import Agent
 from config import MODEL, VERSION
 from tools import MUTATING_TOOLS, TOOL_MAP
 from updater import REPO_URL, check_latest_version, run_self_update
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+PASTE_DIR = Path.home() / ".suba-agent" / "images"
 
 SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/clear", "Làm mới cuộc trò chuyện"),
@@ -65,6 +73,95 @@ def _build_logo() -> Text:
     return text
 
 
+def extract_image_paths(text: str) -> list[str]:
+    """Extract existing local image file paths from pasted text or file:// URIs."""
+    found: list[str] = []
+    for raw in text.strip().splitlines():
+        item = raw.strip().strip("'\"")
+        if not item:
+            continue
+        if item.startswith("file://"):
+            item = unquote(urlparse(item).path)
+        p = Path(item).expanduser()
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS:
+            found.append(str(p.resolve()))
+    return found
+
+
+def _save_clipboard_png(data: bytes) -> str:
+    PASTE_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"paste_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
+    target = PASTE_DIR / name
+    target.write_bytes(data)
+    return str(target)
+
+
+def grab_clipboard() -> tuple[str, str]:
+    """Read image or text from system clipboard.
+
+    Returns ("image", path), ("text", content), or ("error", reason).
+    """
+    if shutil.which("wl-paste"):
+        types_res = subprocess.run(
+            ["wl-paste", "--list-types"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        types = types_res.stdout.splitlines() if types_res.returncode == 0 else []
+        if "image/png" in types:
+            img_res = subprocess.run(
+                ["wl-paste", "--no-newline", "--type", "image/png"],
+                capture_output=True,
+                timeout=5,
+            )
+            if img_res.returncode == 0 and img_res.stdout:
+                return "image", _save_clipboard_png(img_res.stdout)
+        txt_res = subprocess.run(
+            ["wl-paste", "--no-newline"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if txt_res.returncode == 0 and txt_res.stdout:
+            imgs = extract_image_paths(txt_res.stdout)
+            if imgs:
+                return "image", imgs[0]
+            return "text", txt_res.stdout
+
+    if shutil.which("xclip"):
+        targets_res = subprocess.run(
+            ["xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        targets = targets_res.stdout.splitlines() if targets_res.returncode == 0 else []
+        if "image/png" in targets:
+            img_res = subprocess.run(
+                ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"],
+                capture_output=True,
+                timeout=5,
+            )
+            if img_res.returncode == 0 and img_res.stdout:
+                return "image", _save_clipboard_png(img_res.stdout)
+        txt_res = subprocess.run(
+            ["xclip", "-selection", "clipboard", "-o"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if txt_res.returncode == 0 and txt_res.stdout:
+            imgs = extract_image_paths(txt_res.stdout)
+            if imgs:
+                return "image", imgs[0]
+            return "text", txt_res.stdout
+
+    if os.environ.get("XDG_SESSION_TYPE") == "wayland" and not shutil.which("wl-paste"):
+        return "error", "Trên Wayland cần cài `wl-clipboard` (`sudo apt install wl-clipboard`) để Ctrl+V ảnh."
+    return "error", "Clipboard trống hoặc không hỗ trợ định dạng ảnh."
+
+
 class SubaTUI(App):
     """Minimalist Claude / Antigravity-inspired full-screen TUI for suba-agent."""
 
@@ -72,6 +169,8 @@ class SubaTUI(App):
     BINDINGS = [
         Binding("ctrl+l", "clear_chat", "Clear", show=False, priority=True),
         Binding("shift+tab", "toggle_mode", "Toggle mode", show=False, priority=True),
+        Binding("ctrl+v", "paste_clipboard", "Paste", show=False, priority=True),
+        Binding("ctrl+x", "clear_attachments", "Clear images", show=False, priority=True),
         Binding("ctrl+c", "quit", "Quit", show=False, priority=True),
     ]
 
@@ -136,6 +235,15 @@ class SubaTUI(App):
         display: none;
     }
     #thinking-line.visible {
+        display: block;
+    }
+    #attach-bar {
+        height: auto;
+        padding: 0 3;
+        color: #a5d6ff;
+        display: none;
+    }
+    #attach-bar.visible {
         display: block;
     }
     #confirm-box {
@@ -232,6 +340,7 @@ class SubaTUI(App):
         self._busy = False
         self._history: list[str] = []
         self._history_idx = 0
+        self._pending_images: list[str] = []
         self._current_md: Markdown | None = None
         self._current_buf = ""
         self._spin_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
@@ -251,12 +360,13 @@ class SubaTUI(App):
             yield Static("", id="confirm-title")
             yield Static("", id="confirm-args")
             yield Static("", id="confirm-options")
+        yield Static("", id="attach-bar")
         yield Static("", id="slash-hints")
         yield Static("─" * 120, id="rule-top", classes="prompt-rule")
         with Horizontal(id="prompt-row"):
             yield Static(">", id="prompt-caret")
             yield Input(
-                placeholder="Ask anything, or type / for commands...",
+                placeholder="Ask anything, Ctrl+V paste image, or / for commands...",
                 id="prompt-input",
             )
         yield Static("─" * 120, id="rule-bottom", classes="prompt-rule")
@@ -276,6 +386,21 @@ class SubaTUI(App):
 
     def _refresh_footer(self) -> None:
         self.query_one("#footer-right", Static).update(self._mode_label())
+
+    def _refresh_attachments(self) -> None:
+        bar = self.query_one("#attach-bar", Static)
+        if not self._pending_images:
+            bar.remove_class("visible")
+            bar.update("")
+            return
+        labels = [f"[Image #{i + 1}: {Path(p).name}]" for i, p in enumerate(self._pending_images)]
+        bar.update("📎 " + " ".join(labels) + "  (Ctrl+X bỏ ảnh)")
+        bar.add_class("visible")
+
+    def _attach_image(self, path: str) -> None:
+        if path not in self._pending_images:
+            self._pending_images.append(path)
+        self._refresh_attachments()
 
     def _mount_welcome(self) -> None:
         chat = self.query_one("#chat-log", VerticalScroll)
@@ -381,9 +506,30 @@ class SubaTUI(App):
         if self._busy:
             return
         self.agent = Agent(model=self.agent.model)
+        self._pending_images.clear()
+        self._refresh_attachments()
         chat = self.query_one("#chat-log", VerticalScroll)
         await chat.remove_children()
         self._mount_welcome()
+
+    def action_clear_attachments(self) -> None:
+        if self._pending_images:
+            self._pending_images.clear()
+            self._refresh_attachments()
+
+    def action_paste_clipboard(self) -> None:
+        if self._busy or self._choice_active:
+            return
+        kind, payload = grab_clipboard()
+        if kind == "image":
+            self._attach_image(payload)
+        elif kind == "text":
+            inp = self.query_one("#prompt-input", Input)
+            inp.insert_text_at_cursor(payload.replace("\n", " "))
+        else:
+            chat = self.query_one("#chat-log", VerticalScroll)
+            chat.mount(Static(payload, classes="system-msg"))
+            self._scroll_bottom()
 
     def action_toggle_mode(self) -> None:
         self.auto_approve = not self.auto_approve
@@ -394,12 +540,26 @@ class SubaTUI(App):
         self._scroll_bottom()
 
     def _show_help(self) -> None:
-        lines = ["Shortcuts: Shift+Tab đổi mode (ask/auto) · Ctrl+L xóa chat · ↑/↓ lịch sử · Ctrl+C thoát", "Commands:"]
+        lines = [
+            "Shortcuts: Ctrl+V dán ảnh/text · Ctrl+X bỏ ảnh · Shift+Tab đổi mode · Ctrl+L xóa chat · ↑/↓ lịch sử · Ctrl+C thoát",
+            "Commands:",
+        ]
         for cmd, desc in SLASH_COMMANDS:
             lines.append(f"  {cmd:<10} {desc}")
         chat = self.query_one("#chat-log", VerticalScroll)
         chat.mount(Static("\n".join(lines), classes="system-msg"))
         self._scroll_bottom()
+
+    @on(Paste)
+    def _on_paste_event(self, event: Paste) -> None:
+        if self._busy or self._choice_active:
+            return
+        imgs = extract_image_paths(event.text)
+        if imgs:
+            for img in imgs:
+                self._attach_image(img)
+            event.prevent_default()
+            event.stop()
 
     @on(Input.Changed, "#prompt-input")
     def _on_input_changed(self, event: Input.Changed) -> None:
@@ -471,15 +631,16 @@ class SubaTUI(App):
     async def _on_submit(self, event: Input.Submitted) -> None:
         text = event.value.strip()
         event.input.value = ""
-        if not text or self._busy:
+        if (not text and not self._pending_images) or self._busy:
             return
 
         if text == "?":
             self._show_help()
             return
 
-        self._history.append(text)
-        self._history_idx = len(self._history)
+        if text:
+            self._history.append(text)
+            self._history_idx = len(self._history)
 
         if text in ("/exit", "/quit", "exit", "quit"):
             self.exit()
@@ -516,10 +677,17 @@ class SubaTUI(App):
             self._run_compact_worker()
             return
 
+        images = list(self._pending_images)
+        self._pending_images.clear()
+        self._refresh_attachments()
+
+        prompt_text = text or "Hãy xem và mô tả ảnh đính kèm."
+        badge = f"[{len(images)} ảnh] " if images else ""
+
         chat = self.query_one("#chat-log", VerticalScroll)
-        chat.mount(Static(f"> {text}", classes="user-msg"))
+        chat.mount(Static(f"> {badge}{prompt_text}", classes="user-msg"))
         self._scroll_bottom()
-        self._run_agent_worker(text)
+        self._run_agent_worker(prompt_text, images)
 
     def _append_token_ui(self, token: str) -> None:
         if self._current_md is None:
@@ -647,13 +815,14 @@ class SubaTUI(App):
         self.call_from_thread(_done)
 
     @work(thread=True)
-    def _run_agent_worker(self, prompt: str) -> None:
+    def _run_agent_worker(self, prompt: str, images: list[str] | None = None) -> None:
         self._busy = True
         self.call_from_thread(setattr, self.query_one("#prompt-input", Input), "disabled", True)
         self.call_from_thread(self._start_spinner)
         try:
             reply = self.agent.run(
                 prompt,
+                images=images or None,
                 on_token=lambda tok: self.call_from_thread(self._append_token_ui, tok),
                 on_tool=lambda n, a, r: self.call_from_thread(self._append_tool_ui, n, a, r),
                 confirm_tool=self._ask_confirm_sync,
