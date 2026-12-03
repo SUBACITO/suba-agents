@@ -10,7 +10,12 @@ class Agent:
         self.model = model
         self.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
-    def _stream_turn(self, on_token=None, use_tools: bool = True) -> tuple[str, list]:
+    def _stream_turn(
+        self,
+        on_token=None,
+        on_thinking=None,
+        use_tools: bool = True,
+    ) -> tuple[str, list]:
         kwargs = {
             "model": self.model,
             "messages": self.messages,
@@ -26,6 +31,9 @@ class Agent:
 
         for chunk in stream:
             msg = chunk.message
+            thinking = getattr(msg, "thinking", None)
+            if thinking and on_thinking:
+                on_thinking(thinking)
             if msg.content:
                 content_parts.append(msg.content)
                 if on_token:
@@ -40,6 +48,8 @@ class Agent:
         user_input: str,
         images: list[str] | None = None,
         on_token=None,
+        on_thinking=None,
+        on_tool_start=None,
         on_tool=None,
         confirm_tool=None,
     ) -> str:
@@ -51,7 +61,11 @@ class Agent:
         call_counts: dict[str, int] = {}
 
         for _ in range(MAX_STEPS):
-            full_content, tool_calls = self._stream_turn(on_token=on_token, use_tools=True)
+            full_content, tool_calls = self._stream_turn(
+                on_token=on_token,
+                on_thinking=on_thinking,
+                use_tools=True,
+            )
 
             assistant_msg: dict = {"role": "assistant", "content": full_content}
             if tool_calls:
@@ -82,6 +96,8 @@ class Agent:
                 elif confirm_tool and not confirm_tool(name, args):
                     result = "Error: user denied permission to run this tool."
                 else:
+                    if on_tool_start:
+                        on_tool_start(name, args)
                     result = self._run_tool(call)
 
                 if on_tool:
@@ -100,7 +116,11 @@ class Agent:
             "role": "user",
             "content": "Bạn đã hết lượt gọi tool. Hãy tóm tắt ngắn gọn kết quả đã làm được và những gì còn lại cho người dùng.",
         })
-        summary, _ = self._stream_turn(on_token=on_token, use_tools=False)
+        summary, _ = self._stream_turn(
+            on_token=on_token,
+            on_thinking=on_thinking,
+            use_tools=False,
+        )
         self.messages.append({"role": "assistant", "content": summary})
         return summary or "Stopped: too many steps."
 
