@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "suba-agent"
+version = "0.1.0"
+description = "Local coding & web AI agent CLI powered by Ollama"
+requires-python = ">=3.10"
+dependencies = [
+    "ollama",
+    "ddgs",
+    "httpx",
+    "rich",
+    "prompt_toolkit",
+]
+
+[project.scripts]
+suba = "main:main"
+
+[tool.setuptools]
+py-modules = ["main", "config"]
+packages = ["agent", "tools"]

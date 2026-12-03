@@ -1,0 +1,5 @@
+ollama>=0.6.4
+ddgs
+httpx
+rich
+prompt_toolkit
