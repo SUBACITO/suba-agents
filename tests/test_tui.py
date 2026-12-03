@@ -3,13 +3,14 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from textual.containers import Vertical
 from textual.widgets import Input, Markdown, Static
 
-from tui import ConfirmToolScreen, SubaTUI
+from tui import SubaTUI
 
 
 class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
-    async def test_slash_commands_mode_toggle_and_tool_confirmation(self) -> None:
+    async def test_slash_commands_mode_toggle_and_inline_confirmation(self) -> None:
         def fake_chat(**kwargs):
             if len(kwargs["messages"]) == 2:
                 call = SimpleNamespace(
@@ -71,24 +72,27 @@ class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any("Shift+Tab" in m for m in sys_msgs))
                 self.assertTrue(any("run_command" in m for m in sys_msgs))
 
-                # Submit user prompt that triggers ConfirmToolScreen
+                # Submit user prompt that triggers inline confirmation box (not a modal!)
                 inp.value = "create test file"
                 await pilot.press("enter")
 
+                confirm_box = app.query_one("#confirm-box", Vertical)
                 for _ in range(40):
-                    if isinstance(app.screen, ConfirmToolScreen):
+                    if app._confirm_active and confirm_box.has_class("visible"):
                         break
                     await asyncio.sleep(0.05)
-                self.assertIsInstance(app.screen, ConfirmToolScreen)
+                self.assertTrue(app._confirm_active)
+                self.assertTrue(confirm_box.has_class("visible"))
 
-                # Deny the tool via 'n' key
-                await pilot.press("n")
+                # Navigate down twice (Yes -> Always -> No) and press Enter to deny
+                await pilot.press("down", "down", "enter")
 
                 for _ in range(40):
                     if not app._busy:
                         break
                     await asyncio.sleep(0.05)
                 self.assertFalse(app._busy)
+                self.assertFalse(confirm_box.has_class("visible"))
 
                 tool_msgs = [str(w.content) for w in app.query(".tool-msg") if isinstance(w, Static)]
                 self.assertTrue(any("write_file" in m and "denied" in m for m in tool_msgs))

@@ -7,8 +7,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Key
-from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Markdown, Static
+from textual.widgets import Input, Markdown, Static
 
 from agent.agent import Agent
 from config import MODEL
@@ -24,7 +23,13 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/exit", "Thoát ứng dụng"),
 ]
 
-# 6-row pixel-art 'S' logo rendered with half-blocks
+_CONFIRM_OPTIONS: list[tuple[str, str]] = [
+    ("yes", "1. Yes (y)"),
+    ("always", "2. Always allow this session (a)"),
+    ("no", "3. No (n)"),
+]
+
+# 6-row pixel-art 'S' logo
 _LOGO_ROWS = [
     "  ███████  ",
     " ███   ███ ",
@@ -45,92 +50,11 @@ _LOGO_COLORS = [
 
 def _build_logo() -> Text:
     text = Text()
-    for r_idx, row in enumerate( _LOGO_ROWS):
-        color = _LOGO_COLORS[r_idx]
-        text.append(row, style=color)
+    for r_idx, row in enumerate(_LOGO_ROWS):
+        text.append(row, style=_LOGO_COLORS[r_idx])
         if r_idx < len(_LOGO_ROWS) - 1:
             text.append("\n")
     return text
-
-
-class ConfirmToolScreen(ModalScreen[str]):
-    """Minimalist dark modal confirmation dialog for mutating or shell tools."""
-
-    BINDINGS = [
-        Binding("y", "choose('yes')", "Allow"),
-        Binding("n", "choose('no')", "Deny"),
-        Binding("escape", "choose('no')", "Deny"),
-        Binding("a", "choose('always')", "Always"),
-    ]
-
-    DEFAULT_CSS = """
-    ConfirmToolScreen {
-        align: center middle;
-        background: rgba(10, 12, 16, 0.78);
-    }
-    #confirm-dialog {
-        width: 78%;
-        max-width: 88;
-        height: auto;
-        border: round #3b4252;
-        background: #141820;
-        padding: 1 2;
-    }
-    #confirm-title {
-        text-style: bold;
-        color: #feca57;
-        margin-bottom: 1;
-    }
-    #confirm-body {
-        max-height: 15;
-        overflow-y: auto;
-        margin-bottom: 1;
-        padding: 1;
-        background: #0d1016;
-        border-left: thick #3b4252;
-        color: #d8dee9;
-    }
-    #confirm-actions {
-        height: auto;
-        align-horizontal: right;
-    }
-    #confirm-actions Button {
-        margin-left: 1;
-        min-width: 14;
-    }
-    """
-
-    def __init__(self, tool_name: str, tool_args: dict) -> None:
-        super().__init__()
-        self.tool_name = tool_name
-        self.tool_args = tool_args
-
-    def compose(self) -> ComposeResult:
-        args_preview = "\n".join(
-            f"{k} = {repr(v)[:300]}" for k, v in self.tool_args.items()
-        ) or "(no arguments)"
-        with Vertical(id="confirm-dialog"):
-            yield Static(f"Allow tool `{self.tool_name}`?", id="confirm-title")
-            yield Static(args_preview, id="confirm-body")
-            with Horizontal(id="confirm-actions"):
-                yield Button("Yes (y)", id="btn-yes", variant="success")
-                yield Button("No (n)", id="btn-no", variant="error")
-                yield Button("Always (a)", id="btn-always", variant="warning")
-
-    def action_choose(self, decision: str) -> None:
-        self.dismiss(decision)
-
-    @on(Button.Pressed, "#btn-yes")
-    def _yes(self) -> None:
-        self.dismiss("yes")
-
-    @on(Button.Pressed, "#btn-no")
-    def _no(self) -> None:
-        self.dismiss("no")
-
-    @on(Button.Pressed, "#btn-always")
-    def _always(self) -> None:
-        self.dismiss("always")
 
 
 class SubaTUI(App):
@@ -206,6 +130,31 @@ class SubaTUI(App):
     #thinking-line.visible {
         display: block;
     }
+    #confirm-box {
+        height: auto;
+        margin: 0 2 1 2;
+        padding: 1 2;
+        border-left: thick #d29922;
+        background: #12161e;
+        display: none;
+    }
+    #confirm-box.visible {
+        display: block;
+    }
+    #confirm-title {
+        color: #feca57;
+        text-style: bold;
+        margin-bottom: 1;
+    }
+    #confirm-args {
+        color: #c9d1d9;
+        margin-bottom: 1;
+        max-height: 8;
+        overflow-y: auto;
+    }
+    #confirm-options {
+        color: #e6edf3;
+    }
     #slash-hints {
         height: auto;
         padding: 0 3;
@@ -221,10 +170,16 @@ class SubaTUI(App):
         margin: 0 2;
         color: #30363d;
     }
+    .prompt-rule.hidden {
+        display: none;
+    }
     #prompt-row {
         height: auto;
         margin: 0 2;
         align-vertical: middle;
+    }
+    #prompt-row.hidden {
+        display: none;
     }
     #prompt-caret {
         width: 2;
@@ -268,19 +223,28 @@ class SubaTUI(App):
         self._spin_frames = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
         self._spin_idx = 0
         self._spin_timer = None
+        # Inline tool confirmation state
+        self._confirm_active = False
+        self._confirm_idx = 0
+        self._confirm_event: threading.Event | None = None
+        self._confirm_choice = "no"
 
     def compose(self) -> ComposeResult:
         yield VerticalScroll(id="chat-log")
         yield Static("", id="thinking-line")
+        with Vertical(id="confirm-box"):
+            yield Static("", id="confirm-title")
+            yield Static("", id="confirm-args")
+            yield Static("", id="confirm-options")
         yield Static("", id="slash-hints")
-        yield Static("─" * 120, classes="prompt-rule")
+        yield Static("─" * 120, id="rule-top", classes="prompt-rule")
         with Horizontal(id="prompt-row"):
             yield Static(">", id="prompt-caret")
             yield Input(
                 placeholder="Ask anything, or type / for commands...",
                 id="prompt-input",
             )
-        yield Static("─" * 120, classes="prompt-rule")
+        yield Static("─" * 120, id="rule-bottom", classes="prompt-rule")
         with Horizontal(id="footer-bar"):
             yield Static("? for shortcuts", id="footer-left")
             yield Static(self._mode_label(), id="footer-right")
@@ -339,6 +303,49 @@ class SubaTUI(App):
         line.remove_class("visible")
         line.update("")
 
+    def _render_confirm_options(self) -> None:
+        rendered = Text()
+        for i, (_key, label) in enumerate(_CONFIRM_OPTIONS):
+            if i == self._confirm_idx:
+                rendered.append(f"❯ {label}", style="bold #58a6ff")
+            else:
+                rendered.append(f"  {label}", style="#8b949e")
+            if i < len(_CONFIRM_OPTIONS) - 1:
+                rendered.append("\n")
+        self.query_one("#confirm-options", Static).update(rendered)
+
+    def _show_inline_confirm(self, name: str, args: dict, event: threading.Event) -> None:
+        self._stop_spinner()
+        self._confirm_active = True
+        self._confirm_idx = 0
+        self._confirm_event = event
+        self._confirm_choice = "no"
+
+        args_preview = "\n".join(f"{k}: {repr(v)[:240]}" for k, v in args.items()) or "(no arguments)"
+        self.query_one("#confirm-title", Static).update(f"Allow {name}?")
+        self.query_one("#confirm-args", Static).update(args_preview)
+        self._render_confirm_options()
+
+        self.query_one("#confirm-box", Vertical).add_class("visible")
+        self.query_one("#prompt-row").add_class("hidden")
+        self.query_one("#rule-top").add_class("hidden")
+        self.query_one("#rule-bottom").add_class("hidden")
+        self.query_one("#footer-left", Static).update("↑/↓ select · Enter confirm · y/a/n")
+        self._scroll_bottom()
+
+    def _resolve_inline_confirm(self, choice: str) -> None:
+        if not self._confirm_active:
+            return
+        self._confirm_choice = choice
+        self._confirm_active = False
+        self.query_one("#confirm-box", Vertical).remove_class("visible")
+        self.query_one("#prompt-row").remove_class("hidden")
+        self.query_one("#rule-top").remove_class("hidden")
+        self.query_one("#rule-bottom").remove_class("hidden")
+        self.query_one("#footer-left", Static).update("? for shortcuts")
+        if self._confirm_event is not None:
+            self._confirm_event.set()
+
     async def action_clear_chat(self) -> None:
         if self._busy:
             return
@@ -378,6 +385,26 @@ class SubaTUI(App):
 
     @on(Key)
     def _handle_keys(self, event: Key) -> None:
+        if self._confirm_active:
+            key = event.key.lower()
+            if key == "up":
+                self._confirm_idx = (self._confirm_idx - 1) % len(_CONFIRM_OPTIONS)
+                self._render_confirm_options()
+            elif key == "down":
+                self._confirm_idx = (self._confirm_idx + 1) % len(_CONFIRM_OPTIONS)
+                self._render_confirm_options()
+            elif key == "enter":
+                self._resolve_inline_confirm(_CONFIRM_OPTIONS[self._confirm_idx][0])
+            elif key in ("y", "1"):
+                self._resolve_inline_confirm("yes")
+            elif key in ("a", "2"):
+                self._resolve_inline_confirm("always")
+            elif key in ("n", "3", "escape"):
+                self._resolve_inline_confirm("no")
+            event.prevent_default()
+            event.stop()
+            return
+
         inp = self.query_one("#prompt-input", Input)
         if not inp.has_focus:
             return
@@ -500,21 +527,14 @@ class SubaTUI(App):
     def _ask_confirm_sync(self, name: str, args: dict) -> bool:
         if name not in MUTATING_TOOLS or self.auto_approve:
             return True
-        self.call_from_thread(self._stop_spinner)
         done = threading.Event()
-        decision_box = ["no"]
-
-        def _on_decision(choice: str | None) -> None:
-            decision_box[0] = choice or "no"
-            done.set()
-
-        self.call_from_thread(self.push_screen, ConfirmToolScreen(name, args), _on_decision)
+        self.call_from_thread(self._show_inline_confirm, name, args, done)
         done.wait()
-        if decision_box[0] == "always":
+        if self._confirm_choice == "always":
             self.auto_approve = True
             self.call_from_thread(self._refresh_footer)
             return True
-        return decision_box[0] == "yes"
+        return self._confirm_choice == "yes"
 
     @work(thread=True)
     def _run_agent_worker(self, prompt: str) -> None:
