@@ -3,3 +3,4 @@ ddgs
 httpx
 rich
 prompt_toolkit
+textual

@@ -1,0 +1,111 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from textual.containers import Vertical
+from textual.widgets import Input, Markdown, Static
+
+from tui import SubaTUI
+
+
+class TestSubaTUI(unittest.IsolatedAsyncioTestCase):
+    async def test_slash_commands_mode_toggle_and_inline_confirmation(self) -> None:
+        def fake_chat(**kwargs):
+            if len(kwargs["messages"]) == 2:
+                call = SimpleNamespace(
+                    function=SimpleNamespace(
+                        name="write_file",
+                        arguments={"path": "_tui_test.txt", "content": "hi"},
+                    )
+                )
+                return iter([SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[call]))])
+            return iter([SimpleNamespace(message=SimpleNamespace(content="All **done**.", tool_calls=None))])
+
+        app = SubaTUI(model="test-model", auto_approve=False)
+
+        with patch("ollama.chat", side_effect=fake_chat):
+            async with app.run_test() as pilot:
+                await pilot.pause()
+
+                # Check hero logo, footer mode label, and input
+                self.assertIsNotNone(app.query_one("#hero-logo", Static))
+                footer_right = app.query_one("#footer-right", Static)
+                self.assertEqual(str(footer_right.content), "ask · test-model")
+
+                inp = app.query_one("#prompt-input", Input)
+                self.assertFalse(inp.disabled)
+
+                # Test Shift+Tab toggles ask <-> auto
+                await pilot.press("shift+tab")
+                await pilot.pause()
+                self.assertTrue(app.auto_approve)
+                self.assertEqual(str(footer_right.content), "auto · test-model")
+                await pilot.press("shift+tab")
+                await pilot.pause()
+                self.assertFalse(app.auto_approve)
+
+                # Test slash hint bar & Tab completion
+                inp.value = "/mo"
+                await pilot.pause()
+                hints = app.query_one("#slash-hints", Static)
+                self.assertTrue(hints.has_class("visible"))
+                await pilot.press("tab")
+                await pilot.pause()
+                self.assertEqual(inp.value, "/model ")
+
+                # Test /model command
+                inp.value = "/model custom-9b"
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertEqual(app.agent.model, "custom-9b")
+                self.assertEqual(str(footer_right.content), "ask · custom-9b")
+
+                # Test ? help shortcut and /tools command
+                inp.value = "?"
+                await pilot.press("enter")
+                await pilot.pause()
+                inp.value = "/tools"
+                await pilot.press("enter")
+                await pilot.pause()
+                sys_msgs = [str(w.content) for w in app.query(".system-msg") if isinstance(w, Static)]
+                self.assertTrue(any("Shift+Tab" in m for m in sys_msgs))
+                self.assertTrue(any("run_command" in m for m in sys_msgs))
+
+                # Submit user prompt that triggers inline confirmation box (not a modal!)
+                inp.value = "create test file"
+                await pilot.press("enter")
+
+                confirm_box = app.query_one("#confirm-box", Vertical)
+                for _ in range(40):
+                    if app._confirm_active and confirm_box.has_class("visible"):
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertTrue(app._confirm_active)
+                self.assertTrue(confirm_box.has_class("visible"))
+
+                # Navigate down twice (Yes -> Always -> No) and press Enter to deny
+                await pilot.press("down", "down", "enter")
+
+                for _ in range(40):
+                    if not app._busy:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertFalse(app._busy)
+                self.assertFalse(confirm_box.has_class("visible"))
+
+                tool_msgs = [str(w.content) for w in app.query(".tool-msg") if isinstance(w, Static)]
+                self.assertTrue(any("write_file" in m and "denied" in m for m in tool_msgs))
+
+                md_widgets = list(app.query(Markdown))
+                self.assertGreaterEqual(len(md_widgets), 1)
+
+                # Test /clear command
+                inp.value = "/clear"
+                await pilot.press("enter")
+                await pilot.pause()
+                self.assertEqual(len(app.agent.messages), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
